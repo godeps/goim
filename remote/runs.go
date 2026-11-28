@@ -279,6 +279,25 @@ func (s *Service) Answer(ctx context.Context, p Principal, runID, requestID stri
 // different run even after completion or subsequent polls. Empty polls are not
 // claims and can be retried while waiting for work.
 func (s *Service) Poll(ctx context.Context, token string, req PollRequest) (PollResponse, error) {
+	return s.poll(ctx, token, req, "", "")
+}
+
+// PollForRun is a host-side, exact-run claim. It never selects another queued
+// run, replays another claim, or returns another active assignment. The host
+// must independently authorize the principal and run, and recheck its own
+// business authorization before returning the assignment to the device.
+// This method is not exposed by the generic HTTP handler.
+func (s *Service) PollForRun(ctx context.Context, p Principal, token string, req PollRequest, runID string) (PollResponse, error) {
+	if err := validatePrincipal(p); err != nil {
+		return PollResponse{}, err
+	}
+	if !opaqueID.MatchString(runID) {
+		return PollResponse{}, problem("invalid_run", 400)
+	}
+	return s.poll(ctx, token, req, p.ID, runID)
+}
+
+func (s *Service) poll(ctx context.Context, token string, req PollRequest, principal, expectedRun string) (PollResponse, error) {
 	out := PollResponse{RetryAfterSeconds: 2}
 	issued, err := timedID(req.ID, "pc1")
 	if err != nil {
@@ -288,15 +307,27 @@ func (s *Service) Poll(ctx context.Context, token string, req PollRequest) (Poll
 	if err != nil {
 		return out, err
 	}
-	err = s.mutate(ctx, h, "", func(st *state, now time.Time) error {
+	if principal != "" && h != hash(principal) {
+		return PollResponse{}, problem("unauthorized", 401)
+	}
+	err = s.mutate(ctx, h, principal, func(st *state, now time.Time) error {
 		d, e := checkDevice(st, id, token)
 		if e != nil {
 			return e
 		}
 		out = PollResponse{RetryAfterSeconds: 2}
+		if expectedRun != "" {
+			r, err := ownedRun(st, expectedRun)
+			if err != nil || r.Run.DeviceID != id {
+				return problem("not_found", 404)
+			}
+		}
 		d.Device.LastSeen = now
 		for _, r := range st.Runs {
 			if r.Run.DeviceID == id && r.ClaimID == req.ID {
+				if expectedRun != "" && r.Run.ID != expectedRun {
+					return problem("claim_scope_conflict", 409)
+				}
 				out.Assignment = &Assignment{Run: r.Run, New: true}
 				return nil
 			}
@@ -305,6 +336,9 @@ func (s *Service) Poll(ctx context.Context, token string, req PollRequest) (Poll
 			return err
 		}
 		if d.ActiveRun != "" {
+			if expectedRun != "" && d.ActiveRun != expectedRun {
+				return problem("claim_scope_conflict", 409)
+			}
 			r := st.Runs[d.ActiveRun]
 			if r == nil {
 				return problem("state_corrupt", 500)
@@ -314,11 +348,14 @@ func (s *Service) Poll(ctx context.Context, token string, req PollRequest) (Poll
 		}
 		var chosen *runRecord
 		for _, r := range st.Runs {
-			if r.Run.DeviceID == id && r.Run.State == StateQueued && (chosen == nil || r.Run.CreatedAt.Before(chosen.Run.CreatedAt) || (r.Run.CreatedAt.Equal(chosen.Run.CreatedAt) && r.Run.ID < chosen.Run.ID)) {
+			if (expectedRun == "" || r.Run.ID == expectedRun) && r.Run.DeviceID == id && r.Run.State == StateQueued && (chosen == nil || r.Run.CreatedAt.Before(chosen.Run.CreatedAt) || (r.Run.CreatedAt.Equal(chosen.Run.CreatedAt) && r.Run.ID < chosen.Run.ID)) {
 				chosen = r
 			}
 		}
 		if chosen == nil {
+			if expectedRun != "" {
+				return problem("run_not_claimable", 409)
+			}
 			return nil
 		}
 		chosen.ClaimID = req.ID
@@ -329,6 +366,10 @@ func (s *Service) Poll(ctx context.Context, token string, req PollRequest) (Poll
 		out.Assignment = &Assignment{Run: chosen.Run, New: true}
 		return nil
 	})
+	if err != nil && expectedRun != "" {
+		// A failed CAS or a rejected replay must not disclose an assignment.
+		return PollResponse{}, err
+	}
 	return out, err
 }
 

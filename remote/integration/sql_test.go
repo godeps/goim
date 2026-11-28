@@ -278,6 +278,43 @@ func testSQL(t *testing.T, dialect, dsn string) {
 	if remote.ErrorCode(err) != "not_found" {
 		t.Fatalf("principal isolation: %v", err)
 	}
+	// An exact claim is shared by independent instances without claiming an
+	// unrelated queued run or disclosing the wrong assignment on replay.
+	queue := func() remote.Run {
+		t.Helper()
+		request := create
+		request.IdempotencyKey, err = remote.NewRunKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err := svc1.CreateRun(ctx, owner, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return run
+	}
+	older, selected := queue(), queue()
+	claimID, err := remote.NewPollID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact := remote.PollRequest{ID: claimID}
+	got, err := restarted.PollForRun(ctx, owner, creds.Token, exact, selected.ID)
+	if err != nil || got.Assignment == nil || got.Assignment.Run.ID != selected.ID || !got.Assignment.New {
+		t.Fatal("exact claim failed", err)
+	}
+	got, err = svc1.PollForRun(ctx, owner, creds.Token, exact, selected.ID)
+	if err != nil || got.Assignment == nil || got.Assignment.Run.ID != selected.ID || !got.Assignment.New {
+		t.Fatal("durable exact claim replay failed", err)
+	}
+	got, err = svc1.PollForRun(ctx, owner, creds.Token, exact, older.ID)
+	if remote.ErrorCode(err) != "claim_scope_conflict" || got.Assignment != nil {
+		t.Fatal("wrong exact claim replay", err)
+	}
+	unchanged, err := restarted.Run(ctx, owner, older.ID)
+	if err != nil || unchanged.State != remote.StateQueued {
+		t.Fatal("unrelated queue changed", err)
+	}
 	if err = restarted.RevokeDevice(ctx, owner, creds.DeviceID); err != nil {
 		t.Fatal(err)
 	}
