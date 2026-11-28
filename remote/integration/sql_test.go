@@ -190,6 +190,14 @@ func testSQL(t *testing.T, dialect, dsn string) {
 			t.Fatal("duplicate run under concurrent CAS")
 		}
 	}
+	// Recover the original request across independent host instances without dispatching another run.
+	keyReceipt, err := svc2.RunByRequestKey(ctx, owner, key)
+	if err != nil || keyReceipt.ID != id || keyReceipt.DeviceID != creds.DeviceID || keyReceipt.Agent != "codex" || keyReceipt.Workspace != "repo" || keyReceipt.State != remote.StateQueued {
+		t.Fatalf("durable original request lookup: %+v %v", keyReceipt, err)
+	}
+	if _, err = svc1.RunByRequestKey(ctx, remote.Principal{ID: "bob"}, key); remote.ErrorCode(err) != "not_found" {
+		t.Fatalf("cross-principal request lookup: %v", err)
+	}
 	var firstClaims atomic.Int32
 	errs = make(chan error, 16)
 	for i := 0; i < 16; i++ {
@@ -250,6 +258,21 @@ func testSQL(t *testing.T, dialect, dsn string) {
 	receipt, err = restarted.AppendEvents(ctx, creds.Token, id, batch)
 	if err != nil || receipt.AckSeq != 2 || receipt.State != remote.StateSucceeded {
 		t.Fatalf("durable ACK after reconnect: %+v %v", receipt, err)
+	}
+	keyReceipt, err = restarted.RunByRequestKey(ctx, owner, key)
+	if err != nil || keyReceipt.ID != id || keyReceipt.State != remote.StateSucceeded {
+		t.Fatalf("original request after reconnect: %+v %v", keyReceipt, err)
+	}
+	missingKey, err := remote.NewRunKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = restarted.RunByRequestKey(ctx, owner, missingKey); remote.ErrorCode(err) != "not_found" {
+		t.Fatalf("unknown request: %v", err)
+	}
+	runs, err := restarted.Runs(ctx, owner)
+	if err != nil || len(runs) != 1 || runs[0].ID != id {
+		t.Fatalf("request lookup created work: %d %v", len(runs), err)
 	}
 	_, err = restarted.Run(ctx, remote.Principal{ID: "bob"}, id)
 	if remote.ErrorCode(err) != "not_found" {
